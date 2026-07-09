@@ -1,4 +1,5 @@
 #
+# Copyright 2025 BredOS
 # Copyright 2026 Beryllium
 #
 # This program is free software: you can redistribute it and/or modify
