@@ -18,14 +18,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import os
-import sys
 import logging
-from typing import List, Dict, Any, Optional, Union, Tuple
+from typing import List, Dict, Any, Union
 import traceback
 import pyalpm
-from pathlib import Path
-import shlex
-import subprocess
 
 from beryllium.utilities import Elevator
 
@@ -130,7 +126,6 @@ def list_packages(
 ) -> List[Dict[str, Any]]:
     """Retrieve structured information about installed or available packages."""
     try:
-        needs_cleanup = handle is None
         if handle is None:
             handle = get_handle(sysroot)
             register_syncdbs(handle)
@@ -192,7 +187,6 @@ def search_packages(
 ) -> List[Dict[str, Any]]:
     """Find packages matching specified search criteria across repositories."""
     try:
-        needs_cleanup = handle is None
         if handle is None:
             handle = get_handle(sysroot)
             register_syncdbs(handle)
@@ -255,7 +249,6 @@ def get_package_info(
 ) -> Dict[str, Any]:
     """Retrieve comprehensive package metadata from local or remote repositories."""
     try:
-        needs_cleanup = handle is None
         if handle is None:
             handle = get_handle(sysroot)
             register_syncdbs(handle)
@@ -341,7 +334,11 @@ def install_packages(
     needed_only: bool = False,
     force: bool = False,
 ) -> bool:
-    """Deploy new packages to the system with conflict resolution and dependency handling."""
+    """Deploy new packages to the system with conflict resolution and dependency handling.
+
+    Note: `handle` is accepted for API compatibility but unused; the elevated
+    pacman command runs through the elevator.
+    """
     try:
         # Build pacman command with appropriate options
         cmd_parts = ["pacman", "-S"]
@@ -360,45 +357,18 @@ def install_packages(
 
         cmd_parts.extend(packages)
 
-        # Format command for elevator
-        cmd = " ".join(shlex.quote(part) for part in cmd_parts)
-
-        logger.debug(f"Running command: {cmd}")
-
-        # Use elevator to run the command with elevated privileges
         try:
-            proc = elevator.run(cmd)
-
-            # Read output safely
-            output = []
-            try:
-                # Read the output line by line instead of iterating directly
-                while True:
-                    line = proc.stdout.readline()
-                    if not line:
-                        break
-                    output.append(line)
-            except KeyboardInterrupt:
-                logger.warning("Installation interrupted by user")
-                try:
-                    proc.kill()
-                except:
-                    pass
-                raise PackageOperationError("Package installation was interrupted")
-
-            # Wait for process to complete
-            proc.wait()
-
-            # Join output lines
-            output_text = "".join(output)
-
+            with elevator.run(cmd_parts) as proc:
+                output_text = proc.read()
             if proc.returncode != 0:
                 # Handle package not found errors specifically
                 if "target not found" in output_text:
                     missing_pkgs = []
                     for line in output_text.splitlines():
                         if "target not found:" in line:
-                            missing_pkgs.append(line.split(":", 1)[1].strip())
+                            missing_pkgs.append(
+                                line.split("target not found:", 1)[1].strip()
+                            )
 
                     if missing_pkgs:
                         raise PackageNotFoundError(
@@ -435,11 +405,13 @@ def remove_packages(
     remove_deps: bool = False,
     force: bool = False,
 ) -> bool:
-    """Uninstall packages with optional dependency cleanup and verification."""
+    """Uninstall packages with optional dependency cleanup and verification.
+
+    Unless forced, use `handle` to verify the packages are installed.
+    """
     try:
         # Verify packages are installed unless force is specified
         if not force:
-            needs_cleanup = handle is None
             if handle is None:
                 handle = get_handle(sysroot)
 
@@ -474,38 +446,9 @@ def remove_packages(
 
         cmd_parts.extend(packages)
 
-        # Format command for elevator
-        cmd = " ".join(shlex.quote(part) for part in cmd_parts)
-
-        logger.debug(f"Running command: {cmd}")
-
-        # Use elevator to run the command with elevated privileges
         try:
-            proc = elevator.run(cmd)
-
-            # Read output safely
-            output = []
-            try:
-                # Read the output line by line instead of iterating directly
-                while True:
-                    line = proc.stdout.readline()
-                    if not line:
-                        break
-                    output.append(line)
-            except KeyboardInterrupt:
-                logger.warning("Package removal interrupted by user")
-                try:
-                    proc.kill()
-                except:
-                    pass
-                raise PackageOperationError("Package removal was interrupted")
-
-            # Wait for process to complete
-            proc.wait()
-
-            # Join output lines
-            output_text = "".join(output)
-
+            with elevator.run(cmd_parts) as proc:
+                output_text = proc.read()
             if proc.returncode != 0:
                 raise PackageOperationError(f"Failed to remove packages: {output_text}")
 
@@ -533,7 +476,11 @@ def update_system(
     no_confirm: bool = False,
     force: bool = False,
 ) -> bool:
-    """Upgrade all packages to their latest available versions."""
+    """Upgrade all packages to their latest available versions.
+
+    Note: `handle` is accepted for API compatibility but unused; the elevated
+    pacman command runs through the elevator.
+    """
     try:
         # Build pacman command with appropriate options
         cmd_parts = ["pacman", "-Syu"]
@@ -547,38 +494,9 @@ def update_system(
         if sysroot and sysroot != "/":
             cmd_parts.extend(["--sysroot", sysroot])
 
-        # Format command for elevator
-        cmd = " ".join(shlex.quote(part) for part in cmd_parts)
-
-        logger.debug(f"Running command: {cmd}")
-
-        # Use elevator to run the command with elevated privileges
         try:
-            proc = elevator.run(cmd)
-
-            # Read output safely
-            output = []
-            try:
-                # Read the output line by line instead of iterating directly
-                while True:
-                    line = proc.stdout.readline()
-                    if not line:
-                        break
-                    output.append(line)
-            except KeyboardInterrupt:
-                logger.warning("System update interrupted by user")
-                try:
-                    proc.kill()
-                except:
-                    pass
-                raise PackageOperationError("System update was interrupted")
-
-            # Wait for process to complete
-            proc.wait()
-
-            # Join output lines
-            output_text = "".join(output)
-
+            with elevator.run(cmd_parts) as proc:
+                output_text = proc.read()
             if proc.returncode != 0:
                 raise PackageOperationError(f"Failed to update system: {output_text}")
 
@@ -599,7 +517,11 @@ def update_system(
 def refresh_databases(
     handle: pyalpm.Handle = None, sysroot: str = "/", force: bool = False
 ) -> bool:
-    """Update package database information without installing packages."""
+    """Update package database information without installing packages.
+
+    Note: `handle` is accepted for API compatibility but unused; the elevated
+    pacman command runs through the elevator.
+    """
     try:
         # Build pacman command with appropriate options
         cmd_parts = ["pacman", "-Sy"] if not force else ["pacman", "-Syy"]
@@ -607,38 +529,9 @@ def refresh_databases(
         if sysroot and sysroot != "/":
             cmd_parts.extend(["--sysroot", sysroot])
 
-        # Format command for elevator
-        cmd = " ".join(shlex.quote(part) for part in cmd_parts)
-
-        logger.debug(f"Running command: {cmd}")
-
-        # Use elevator to run the command with elevated privileges
         try:
-            proc = elevator.run(cmd)
-
-            # Read output safely
-            output = []
-            try:
-                # Read the output line by line instead of iterating directly
-                while True:
-                    line = proc.stdout.readline()
-                    if not line:
-                        break
-                    output.append(line)
-            except KeyboardInterrupt:
-                logger.warning("Database refresh interrupted by user")
-                try:
-                    proc.kill()
-                except:
-                    pass
-                raise PackageOperationError("Database refresh was interrupted")
-
-            # Wait for process to complete
-            proc.wait()
-
-            # Join output lines
-            output_text = "".join(output)
-
+            with elevator.run(cmd_parts) as proc:
+                output_text = proc.read()
             if proc.returncode != 0:
                 raise PackageOperationError(
                     f"Failed to refresh databases: {output_text}"
@@ -663,7 +556,6 @@ def is_package_installed(
 ) -> bool:
     """Verify package installation state efficiently without exceptions."""
     try:
-        needs_cleanup = handle is None
         if handle is None:
             handle = get_handle(sysroot)
 
@@ -684,7 +576,6 @@ def get_available_updates(
 ) -> List[Dict[str, Any]]:
     """Identify packages with newer versions available in repositories."""
     try:
-        needs_cleanup = handle is None
         if handle is None:
             handle = get_handle(sysroot)
             register_syncdbs(handle)
@@ -698,7 +589,9 @@ def get_available_updates(
         for local_pkg in localdb.pkgcache:
             for db in syncdbs:
                 sync_pkg = db.get_pkg(local_pkg.name)
-                if sync_pkg and sync_pkg.version != local_pkg.version:
+                if not sync_pkg:
+                    continue
+                if pyalpm.vercmp(sync_pkg.version, local_pkg.version) > 0:
                     updates.append(
                         {
                             "name": local_pkg.name,
@@ -707,7 +600,8 @@ def get_available_updates(
                             "repo": db.name,
                         }
                     )
-                    break
+                # The first repository containing the package takes precedence.
+                break
 
         # No need to call release - handle is released when it goes out of scope
 

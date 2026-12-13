@@ -2,9 +2,9 @@ from setuptools import setup, find_packages
 
 setup(
     name="beryllium",
-    version="1.11.0",
+    version="1.12.0",
     packages=find_packages(),
-    install_requires=["pyrunning", "pysetting", "pyalpm"],
+    install_requires=["pyrunning", "pysetting", "pyalpm", "qrcode"],
     description="Common python functions used in Beryllium applications",
     author="Bill Sideris",
     author_email="bill88t@feline.gr",

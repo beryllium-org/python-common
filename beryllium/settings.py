@@ -18,8 +18,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from typing import Any
-from .logging import lrun, lp
+from .logging import lp
 import os
+import shutil
 from pathlib import Path
 from pysetting import JSONConfiguration
 
@@ -39,12 +40,12 @@ def load_settings(settings: Path, default_settings_path: Path) -> None:
     - settings: The path to the settings file
     - default_settings_path: The path to the default settings file
 
-    Returns: A JSONConfiguration object
+    Returns: None
     """
     lp("Settings file: " + str(settings), mode="debug")
     if not settings.exists():
         lp("Settings file does not exist. Creating..")
-        create_settings_file(settings)
+        create_settings_file(settings, default_settings_path)
 
     global app_settings
     app_settings = JSONConfiguration(settings)
@@ -86,13 +87,14 @@ def create_settings_file(settings: Path, default_settings_path: Path) -> None:
 
     Returns: None
     """
-    settings.parents[0].mkdir(parents=True, exist_ok=True)
-    os.chmod(settings.parents[0], 0o755)
-    lrun(
-        [
-            "cp",
-            str(default_settings_path),
-            str(settings),
-        ]
-    )
-    os.chmod(settings, 0o666)
+    default_settings_path = Path(default_settings_path)
+    if not default_settings_path.is_file():
+        raise FileNotFoundError(
+            f"Default settings file does not exist: {default_settings_path}"
+        )
+    settings = Path(settings)
+    # mode only applies to newly created directories, never to existing ones
+    settings.parents[0].mkdir(parents=True, mode=0o755, exist_ok=True)
+    shutil.copyfile(str(default_settings_path), str(settings))
+    # 0o644: owner-writable, not world-writable
+    os.chmod(settings, 0o644)

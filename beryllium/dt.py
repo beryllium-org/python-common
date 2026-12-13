@@ -1,3 +1,22 @@
+#
+# Copyright 2025 BredOS
+# Copyright 2026 Beryllium
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 import os
 import re
 import shlex
@@ -8,17 +27,23 @@ from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 dtcache = {}
-DTB_PATH = None
 PROC_DT = Path("/proc/device-tree")
 
-candidates = ["/usr/lib/modules/*/dtbs", "/usr/lib/modules/*/dtb", "/boot/dtbs"]
+
+def _find_dtb_path() -> Path | None:
+    # The boot partition overrides module trees, including the running kernel's.
+    modules = Path("/usr/lib/modules") / os.uname().release
+    for path in (Path("/boot/dtbs"), modules / "dtbs", modules / "dtb"):
+        if path.is_dir():
+            return path
+    for pattern in ("/usr/lib/modules/*/dtb", "/usr/lib/modules/*/dtbs"):
+        for path in sorted(glob(pattern), reverse=True):
+            if os.path.isdir(path):
+                return Path(path)
+    return None
 
 
-for pattern in candidates:
-    matches = sorted(glob(pattern))
-    for path in matches:
-        if os.path.isdir(path):
-            DTB_PATH = Path(path)
+DTB_PATH = _find_dtb_path()
 
 
 def force_quote(val: int | str) -> str:
@@ -62,6 +87,15 @@ def parse_uboot() -> dict:
     return config
 
 
+def _uboot_is_setup(ubootcfg: dict) -> bool:
+    """
+    /etc/default/u-boot stores U_BOOT_IS_SETUP as a shell string, and
+    consumers (sys-config.py) compare it stringly ("true"/"false"), so
+    parse_uboot keeps raw strings and this normalizes at the point of use.
+    """
+    return str(ubootcfg.get("U_BOOT_IS_SETUP", "false")).strip().lower() == "true"
+
+
 def encode_uboot(config: dict) -> str:
     lines = [
         "## /etc/default/u-boot - configuration file",
@@ -69,7 +103,7 @@ def encode_uboot(config: dict) -> str:
     for key, val in config.items():
         if isinstance(val, list):
             # Join multi-word values if they were stored as list
-            val_str = " ".join(val)
+            val_str = " ".join(str(v) for v in val)
         else:
             val_str = val
 
@@ -117,7 +151,7 @@ def encode_grub(config: dict) -> str:
     for key, val in config.items():
         if isinstance(val, list):
             # Join multi-word values if they were stored as list
-            val_str = " ".join(val)
+            val_str = " ".join(str(v) for v in val)
         else:
             val_str = val
 
@@ -208,6 +242,9 @@ def gencache() -> dict:
     global dtcache
     res = {"base": {}, "overlays": {}}
 
+    if DTB_PATH is None:
+        return res
+
     try:
         base_files = list(DTB_PATH.rglob("*.dtb"))
         overlay_files = list(DTB_PATH.rglob("*.dtbo"))
@@ -215,6 +252,10 @@ def gencache() -> dict:
         all_files = [(str(path), "base") for path in base_files] + [
             (str(path), "overlays") for path in overlay_files
         ]
+
+        current = {path for path, _ in all_files}
+        for path in dtcache.keys() - current:
+            del dtcache[path]
 
         with ProcessPoolExecutor(max_workers=os.cpu_count()) as executor:
             futures = {
@@ -232,20 +273,12 @@ def gencache() -> dict:
                 if result:
                     path_str, kind, data = result
                     dtcache[path_str] = data
-                    res[kind][path_str] = data
-
-        # Also fill `res` from preexisting dtcache
-        for path_str, data in dtcache.items():
-            if path_str.endswith(".dtb"):
-                res["base"][path_str] = data
-            elif path_str.endswith(".dtbo"):
-                res["overlays"][path_str] = data
 
     except KeyboardInterrupt:
         pass
-    except Exception:
-        pass
 
+    for path, data in dtcache.items():
+        res["base" if path.endswith(".dtb") else "overlays"][path] = data
     return res
 
 
@@ -254,10 +287,16 @@ def detect_live() -> tuple:
     if live_dts is None:
         return None, "Could not read live FDT"
 
+    if DTB_PATH is None:
+        return None, "No DTB path found"
+
     live_dts_str = live_dts.decode()
     live_hash = hash_str(live_dts_str)
     candidates = list(DTB_PATH.rglob("*.dtb"))
 
+    # NOTE: the live FDT's runtime phandle numbering can differ from the
+    # compiled dtbs, so exact-hash matches are rare; the line-set diff
+    # below is a heuristic best-effort match.
     best_match = None
     best_dts = None
     overlay_diff = []
@@ -298,6 +337,9 @@ def identify_base_dtb() -> tuple | None:
     if live_dts is None:
         return None, "Failed to read live FDT"
 
+    if DTB_PATH is None:
+        return None, "No DTB path found"
+
     live_hash = hash_str(live_dts.decode())
 
     candidates = list(DTB_PATH.rglob("*.dtb"))
@@ -315,19 +357,19 @@ def identify_base_dtb() -> tuple | None:
         return None, "No exact match found (overlays likely applied)"
 
 
-# FIXME: Use /proc/mounts instead
 def detect_efidir() -> str | None:
     try:
-        df_output = subprocess.check_output(["df"], text=True)
-    except subprocess.CalledProcessError:
+        with open("/proc/mounts", "r") as f:
+            mount_lines = f.readlines()
+    except OSError:
         return None
 
     boot_mounts = set()
-    for line in df_output.splitlines()[1:]:  # Skip header
+    for line in mount_lines:
         parts = line.split()
-        if len(parts) < 6:
+        if len(parts) < 2:
             continue
-        mount_point = parts[5]
+        mount_point = parts[1]
         if mount_point.startswith("/boot"):
             boot_mounts.add(mount_point)
 
@@ -337,6 +379,21 @@ def detect_efidir() -> str | None:
         return "/boot"
     else:
         return None
+
+
+def configured_base_dtb() -> str | None:
+    if grub_exists():
+        try:
+            base = parse_grub().get("GRUB_DTB")
+        except OSError:
+            base = None
+        if base:
+            return os.path.basename(str(base))
+    if extlinux_exists():
+        cfg = parse_uboot()
+        if _uboot_is_setup(cfg) and cfg.get("U_BOOT_FDT"):
+            return os.path.basename(str(cfg["U_BOOT_FDT"]))
+    return None
 
 
 def identify_overlays() -> list:
@@ -361,15 +418,32 @@ def identify_overlays() -> list:
             pass
     else:
         ubootcfg = parse_uboot()
-        if ubootcfg["U_BOOT_IS_SETUP"]:
-            if "U_BOOT_FDT_OVERLAYS" in ubootcfg:
-                res += ubootcfg["U_BOOT_FDT_OVERLAYS"].split(" ")
+        if _uboot_is_setup(ubootcfg):
+            overlays = ubootcfg.get("U_BOOT_FDT_OVERLAYS")
+            if isinstance(overlays, list):
+                # unquoted values parse as a token list
+                res += [str(o) for o in overlays]
+            elif overlays:
+                res += str(overlays).split()
         elif extlinux_exists():
-            extcfg = dt.parse_extlinux_conf(
+            extcfg = parse_extlinux_conf(
                 Path("/boot/extlinux/extlinux.conf").read_text()
             )
-            if "fdtoverlays" in extlinux:
-                res += extcfg["fdtoverlays"].split(" ")
+            # fdtoverlays is stored per-label and pre-split into a list;
+            # the booting entry is DEFAULT when set, else every label.
+            labels = extcfg.get("labels", {})
+            default_label = extcfg.get("global", {}).get("default")
+            entries = (
+                [labels[default_label]]
+                if default_label in labels
+                else list(labels.values())
+            )
+            for directives in entries:
+                overlays = directives.get("fdtoverlays")
+                if isinstance(overlays, list):
+                    res += overlays
+                elif overlays:
+                    res += str(overlays).split()
     return res
 
 
@@ -421,13 +495,9 @@ def extlinux_exists() -> bool:
 
 
 def booted_with_edk() -> bool:
-    try:
-        output = subprocess.check_output(["journalctl", "-b"], text=True)
-        lines = output.splitlines()[:20]
-        pattern = re.compile(r"efi: EFI v[\d.]+ by .+", re.IGNORECASE)
-        return any(pattern.search(line) for line in lines)
-    except subprocess.CalledProcessError:
-        return False
+    # Booted via UEFI (EDK2 or any vendor) iff the EFI runtime interface
+    # exists; cheaper and more reliable than scanning the boot log.
+    return os.path.isdir("/sys/firmware/efi")
 
 
 def dtb_to_yaml(dtb_path: Path) -> dict | None:

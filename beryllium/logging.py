@@ -18,6 +18,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import os
+import shlex
 from pathlib import Path
 from typing import Callable
 from traceback import print_exception
@@ -27,7 +28,7 @@ from functools import partial
 logger = None
 handler = None
 
-dryrun = False if "DO_DRYRUN" not in os.listdir() else True
+dryrun = "DO_DRYRUN" in os.environ or os.path.lexists("DO_DRYRUN")
 
 
 def setup_logging(
@@ -127,9 +128,18 @@ def rm_old_logs(log_dir_path: str, keep: int = 5) -> None:
     - log_dir_path: The path to the log directory
     - keep: The number of logs to keep. Default is 5
     """
-    logs = sorted(Path(log_dir_path).iterdir(), key=os.path.getmtime)
-    for i in range(len(logs) - keep):
-        os.remove(logs[i])
+    try:
+        logs = sorted(
+            (p for p in Path(log_dir_path).iterdir() if p.is_file()),
+            key=os.path.getmtime,
+        )
+    except OSError:
+        return
+    for old_log in logs[: max(0, len(logs) - keep)]:
+        try:
+            os.remove(old_log)
+        except OSError:
+            pass
 
 
 def lp(message, mode="info") -> None:
@@ -140,20 +150,15 @@ def lp(message, mode="info") -> None:
     - message: The message to log
     - mode: The mode to log the message in. Default is "info"
     """
-    if mode == "info":
-        LogMessage.Info(message).write(logging_handler=handler)
-    elif mode == "debug":
-        LogMessage.Debug(message).write(logging_handler=handler)
-    elif mode == "warn":
-        LogMessage.Warning(message).write(logging_handler=handler)
-    elif mode == "crit":
-        LogMessage.Critical(message).write(logging_handler=handler)
-    elif mode == "error":
-        LogMessage.Error(message).write(logging_handler=handler)
-    elif mode == "exception":
-        LogMessage.Exception(message).write(logging_handler=handler)
-    else:
+    level = {"warn": "warning", "crit": "critical"}.get(mode, mode)
+    if mode not in ("info", "debug", "warn", "crit", "error", "exception"):
         raise ValueError("Invalid mode.")
+    if handler is not None:
+        getattr(LogMessage, level.capitalize())(message).write(logging_handler=handler)
+    elif logger is not None:
+        getattr(logger, level)(message)
+    else:
+        print(f"{level}: {message}", flush=True)
 
 
 def post_run_cmd(info, exitcode) -> None:
@@ -168,7 +173,7 @@ def expected_to_fail(info, exitcode) -> None:
 
 
 def lrun(
-    cmd: list,
+    cmd: list | str,
     force: bool = False,
     silent: bool = False,
     shell: bool = False,
@@ -183,48 +188,34 @@ def lrun(
     - cmd: The command to run
     - force: Whether to run the command even if dryrun is enabled. Default is False
     - silent: Whether to run the command silently. Default is False
-    - shell: Whether to run the command in a shell. Default is False
+    - shell: Run a shell script. Legacy lists contain shell fragments, not argv.
     - cwd: The working directory to run the command in. Default is "."
     Returns: None
     """
-    if dryrun and not force:
-        lp("Would have run: " + " ".join(cmd))
+    if shell:
+        run_cmd = cmd if isinstance(cmd, str) else " ".join(cmd)
+    elif isinstance(cmd, str):
+        raise TypeError("Pass an argument list unless shell=True")
     else:
-        if shell and wait:
-            new_cmd = " ".join(cmd)
-            Command.Shell(
-                new_cmd,
-                is_silent=silent,
-                working_directory=cwd,
-                post_run_function=partial(postrunfn),
-                do_send_output_to_post_run_function=True,
-                do_send_exit_code_to_post_run_function=True,
-            ).run_log_and_wait(logging_handler=handler)
-        elif shell and not wait:
-            new_cmd = " ".join(cmd)
-            Command.Shell(
-                new_cmd,
-                is_silent=silent,
-                working_directory=cwd,
-                post_run_function=partial(postrunfn),
-                do_send_output_to_post_run_function=True,
-                do_send_exit_code_to_post_run_function=True,
-            ).run_and_log(logging_handler=handler)
-        elif not shell and wait:
-            Command(
-                cmd,
-                is_silent=silent,
-                working_directory=cwd,
-                post_run_function=partial(postrunfn),
-                do_send_output_to_post_run_function=True,
-                do_send_exit_code_to_post_run_function=True,
-            ).run_log_and_wait(logging_handler=handler)
-        elif not shell and not wait:
-            Command(
-                cmd,
-                is_silent=silent,
-                working_directory=cwd,
-                post_run_function=partial(postrunfn),
-                do_send_output_to_post_run_function=True,
-                do_send_exit_code_to_post_run_function=True,
-            ).run_and_log(logging_handler=handler)
+        run_cmd = list(cmd)
+
+    if dryrun and not force:
+        display = run_cmd if isinstance(run_cmd, str) else shlex.join(run_cmd)
+        lp("Would have run: " + display)
+        return
+
+    options: dict = dict(
+        is_silent=silent,
+        working_directory=cwd,
+        post_run_function=partial(postrunfn),
+        do_send_output_to_post_run_function=True,
+        do_send_exit_code_to_post_run_function=True,
+    )
+    if isinstance(run_cmd, str):
+        runner = Command.Shell(run_cmd, **options)
+    else:
+        runner = Command(run_cmd, **options)
+    if wait:
+        runner.run_log_and_wait(logging_handler=handler)
+    else:
+        runner.run_and_log(logging_handler=handler)

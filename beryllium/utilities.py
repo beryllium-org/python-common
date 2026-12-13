@@ -17,107 +17,91 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import json
 import os
-import random
-import string
 import shutil
-import secrets
-import tempfile
+from contextlib import suppress
+import textwrap
 import subprocess
 from pathlib import Path
 from threading import Lock
 from functools import wraps
 from time import monotonic, perf_counter
-from typing import Iterator, Optional, Callable, Any
+from typing import Callable, Any
 from .logging import lrun, lp
 
 
 class CommandStream:
-    # Wrapper to help pretend the elevated streams are like Popen
-    def __init__(self, generator: Iterator[str], proc):
-        self._gen = generator
-        self._iter = iter(generator)
-        self._proc = proc
-        self.returncode = 1
+    """One command's output and status, never the persistent daemon's pipes."""
 
-        self.stdin = proc.stdin
-        self.stdout = proc.stdout
-        self.stderr = proc.stderr
+    def __init__(self, elevator):
+        self._elevator = elevator
+        self.returncode = None
+
+    @property
+    def stdout(self):
+        return self
 
     def __enter__(self):
-        if self._proc:
-            return self
+        return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if self._proc and hasattr(self._gen, "close"):
-            try:
-                self.returncode = self._proc.returncode
-            except:
-                pass
-            self._gen.close()
-            self._proc = None
+        if exc_type is None:
+            self.close()
+        else:
+            self.kill()
 
     def __iter__(self):
-        if self._proc:
-            return self
+        return self
 
-    def __next__(self):
-        if self._proc:
-            return next(self._iter)
+    def __next__(self) -> str:
+        if self.returncode is not None:
+            raise StopIteration
+        try:
+            frame = json.loads(self._elevator.proc.stdout.readline())
+            if isinstance(frame, str):
+                return frame
+            if type(frame) is not int:
+                raise ValueError("Invalid command status")
+        except (ValueError, OSError) as exc:
+            self.kill()
+            raise RuntimeError("Lost the elevated command stream") from exc
+        except KeyboardInterrupt:
+            self.kill()
+            raise
+        self.returncode = frame
+        self._elevator._busy.release()
+        raise StopIteration
 
     def read(self) -> str:
-        if self._proc:
-            return "".join(self._iter)
+        return "".join(self)
 
     def readline(self) -> str:
-        if self._proc:
-            try:
-                return next(self._iter)
-            except StopIteration:
-                return ""
+        return next(self, "")
 
     def readlines(self) -> list[str]:
-        if self._proc:
-            return list(self._iter)
+        return list(self)
 
     def close(self) -> None:
-        if self._proc and hasattr(self._gen, "close"):
-            try:
-                self.returncode = self._proc.returncode
-            except:
-                pass
-            self._gen.close()
-            self._proc = None
+        self.wait()
 
-    def wait(self) -> None:
-        if self._proc:
-            try:
-                self.returncode = self._proc.returncode
-            except:
-                pass
-            self._gen.close()
-            self._proc = None
+    def wait(self) -> int:
+        for _ in self:
+            pass
+        assert self.returncode is not None
+        return self.returncode
 
     def kill(self) -> None:
-        if self._proc:
-            try:
-                self.returncode = self._proc.returncode
-            except:
-                pass
-            self._proc.kill()
-            try:
-                self.returncode = self._proc.returncode
-            except:
-                pass
-            self._gen.close()
-            self._proc = None
+        if self.returncode is None:
+            self.returncode = 130
+            self._elevator._disconnect()
 
 
 def debounce(wait):
     """
-    Decorator that will postpone a function's
-    execution until after wait seconds
-    have elapsed since the last time it was invoked.
+    Leading-edge rate limiter: the wrapped function runs at most once per
+    `wait` seconds. Calls inside the window are DROPPED, not postponed —
+    this is a throttle, not a trailing-edge debounce.
     """
 
     def decorator(func):
@@ -166,84 +150,55 @@ def catch_exceptions(func):
 
 
 def detect_device() -> str:
-    """
-    Detect the device model
-
-    Parameters:
-    - None
-
-    Returns:
-    - str: The device model
-    """
-    try:
-        with open("/sys/firmware/devicetree/base/model", "r") as model_file:
-            return model_file.read().rstrip("\n").rstrip("\x00")
-    except FileNotFoundError:
-        try:
-            with open("/sys/class/dmi/id/product_name", "r") as product_name_file:
-                return product_name_file.read().rstrip("\n")
-        except FileNotFoundError:
-            return "unknown"
+    """Use the device tree model when available, falling back to DMI."""
+    for path in (
+        "/sys/firmware/devicetree/base/model",
+        "/sys/class/dmi/id/product_name",
+    ):
+        with suppress(OSError):
+            model = Path(path).read_text(errors="replace").rstrip("\n\x00")
+            if model:
+                return model
+    return "unknown"
 
 
 def detect_session_configuration() -> dict:
-    """
-    Detect the session configuration
+    """Report the configured display manager and the current desktop session."""
+    manager = None
+    with suppress(OSError, RuntimeError):
+        service = Path("/etc/systemd/system/display-manager.service")
+        manager = service.resolve(strict=True).stem
+    return {
+        "dm": manager,
+        "de": os.getenv("XDG_CURRENT_DESKTOP", "").lower() or None,
+        "is_wayland": os.getenv("XDG_SESSION_TYPE") == "wayland",
+    }
 
-    - Parameters:
-        - None
 
-    - Returns:
-        - dict: The session configuration
-    """
+def memory_info() -> dict[str, int]:
+    """Memory counters reported in KiB by the kernel."""
     try:
-        xdg_session_type = os.environ.get("XDG_SESSION_TYPE")
-    except:
-        xdg_session_type = None
-    # Check for the XDG_CURRENT_DESKTOP environment variable and lowercase it
-    try:
-        xdg_current_desktop = os.environ.get("XDG_CURRENT_DESKTOP").lower()
-    except:
-        xdg_current_desktop = None
-    # look at where display-manager.service is symlinked to
-    try:
-        display_manager = os.path.basename(
-            os.path.realpath("/etc/systemd/system/display-manager.service")
-        ).replace(".service", "")
-    except:
-        display_manager = None
-
-    if xdg_session_type == "wayland":
-        return {"dm": display_manager, "de": xdg_current_desktop, "is_wayland": True}
-    else:
-        return {"dm": display_manager, "de": xdg_current_desktop, "is_wayland": False}
+        with open("/proc/meminfo") as stream:
+            return {
+                key.rstrip(":"): int(value)
+                for key, value, *unit in map(str.split, stream)
+                if unit == ["kB"]
+            }
+    except (OSError, ValueError):
+        return {}
 
 
-def get_ram_size(unit: str = "KB") -> int:
-    """
-    Get the total RAM size in the system
-
-    Parameters:
-    - unit: The unit to return the RAM size in. Default is KB
-
-    Returns:
-    - int: The total RAM size in the system
-    """
-    try:
-        with open("/proc/meminfo", "r") as meminfo:
-            for line in meminfo:
-                if line.startswith("MemTotal:"):
-                    if unit == "KB":
-                        return int(line.split()[1])
-                    elif unit == "MB":
-                        return int(line.split()[1]) / 1024
-                    elif unit == "GB":
-                        return int(line.split()[1]) / 1024 / 1024
-                    elif unit == "bytes":
-                        return int(line.split()[1]) * 1024
-    except FileNotFoundError:
-        return 0
-    return 0
+def get_ram_size(unit: str = "KB") -> int | float:
+    kb = memory_info().get("MemTotal", 0)
+    if unit == "KB":
+        return kb
+    if unit == "MB":
+        return kb / 1024
+    if unit == "GB":
+        return kb / 1024 / 1024
+    if unit == "bytes":
+        return kb * 1024
+    raise ValueError(f"Unsupported unit: {unit}")
 
 
 def wrap_lines(lines: list, width: int) -> list:
@@ -263,126 +218,50 @@ def match_filename(cut_filename: str, full_filenames: list) -> str | None:
 class Elevator:
     def __init__(self):
         self.proc = None
-        self.secret = secrets.token_hex(32)
-        self.script_path = None
+        self._busy = Lock()
 
     @property
     def spawned(self) -> bool:
-        return self.proc != None
+        return self.proc is not None and self.proc.poll() is None
 
-    def _make_server_script(self):
-        rand = "".join(random.choices(string.ascii_letters + string.digits, k=8))
-        self.script_path = Path(tempfile.gettempdir()) / f"elevator.{rand}.py"
-        code = f"""#!/usr/bin/env python3
-import os
-import sys
-from time import sleep
-import signal
-import subprocess
-
-PARENT_PID = os.getppid()
-
-def parent_is_alive() -> bool:
-    try:
-        os.kill(PARENT_PID, 0)
-        return True
-    except ProcessLookupError:
-        return False
-
-# Background watcher
-import threading
-def watchdog() -> None:
-    while True:
-        if not parent_is_alive():
-            sys.exit(0)
-        sleep(1)
-
-threading.Thread(target=watchdog, daemon=True).start()
-
-try:
-    os.unlink(__file__)
-except Exception as e:
-    pass
-
-AUTHED = False
-SECRET = {repr(self.secret)}
-
-def readline():
-    line = sys.stdin.readline()
-    if not line:
-        sys.exit(0)
-    return line.strip()
-
-while True:
-    try:
-        line = readline()
-        if not AUTHED:
-            if line == SECRET:
-                AUTHED = True
-                print("[[AUTH_OK]]")
-                sys.stdout.flush()
-            else:
-                print("[[AUTH_FAIL]]")
-                sys.stdout.flush()
-                sys.exit(1)
-            continue
-
-        proc2 = subprocess.Popen(
-            line,
-            shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        # forward each line immediately
-        for out in proc2.stdout:
-            print(out, end='', flush=True)
-        proc2.wait()
-        # end-of-command marker
-        print("[[EOC]]", flush=True)
-    except Exception as e:
-        print(f"ERR: {{e}}", file=sys.stderr, flush=True)
-        print("[[EOC]]", flush=True)
-"""
-        self.script_path.write_text(code)
-        self.script_path.chmod(0o600)
+    def _disconnect(self):
+        proc, self.proc = self.proc, None
+        self._busy.release()
+        if proc is not None:
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    with suppress(OSError):
+                        pipe.close()
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=1)
 
     def _spawn(self):
-        self._make_server_script()
         self.proc = subprocess.Popen(
-            ["pkexec", "python3", str(self.script_path)],
+            ["pkexec", "/usr/bin/python3", "-I", "-m", "beryllium._elevator"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
         )
-        # Send auth key
-        self.proc.stdin.write(self.secret + "\n")
-        self.proc.stdin.flush()
-        response = self.proc.stdout.readline().strip()
-        if response != "[[AUTH_OK]]":
-            self.script_path.unlink()
-            self.proc = None  # Cycle keys for security
-            self.secret = secrets.token_hex(32)
-            self.script_path = None
-            raise RuntimeError("Failed to authenticate with authentication elevator.")
+        assert self.proc.stdout is not None
+        if self.proc.stdout.readline() != "ready\n":
+            raise RuntimeError("Authentication failed or elevator unavailable.")
 
-    def run(self, cmd: str) -> CommandStream:
-        if self.proc is None or self.proc.poll() is not None:
-            self._spawn()
-
-        self.proc.stdin.write(cmd + "\n")
-        self.proc.stdin.flush()
-
-        def generator():
-            for line in self.proc.stdout:
-                if "[[EOC]]" in line:
-                    break
-                yield line
-
-        return CommandStream(generator(), proc=self.proc)
+    def run(self, cmd: str | list) -> CommandStream:
+        """Run argv directly, or a legacy shell string. Consume before reusing."""
+        request = json.dumps(cmd) + "\n"
+        if not self._busy.acquire(blocking=False):
+            raise RuntimeError("Previous elevated command is still active")
+        try:
+            if not self.spawned:
+                self._spawn()
+            assert self.proc is not None and self.proc.stdin is not None
+            self.proc.stdin.write(request)
+            self.proc.stdin.flush()
+            return CommandStream(self)
+        except BaseException:
+            self._disconnect()
+            raise
 
 
 def cp(src_file, dst_dir, overwrite=True) -> None:
@@ -438,7 +317,7 @@ def ls(path: str) -> list:
     return [entry.resolve() for entry in p.iterdir()]
 
 
-def rm(file_path: str, missing_ok: str = False):
+def rm(file_path: str, missing_ok: bool = False):
     """
     Removes a single file.
 

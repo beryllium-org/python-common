@@ -1,3 +1,22 @@
+#
+# Copyright 2025 BredOS
+# Copyright 2026 Beryllium
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 import time, curses, textwrap, sys
 import termios, tty, os, qrcode, io
 
@@ -265,7 +284,8 @@ def detect_size(timeout=0.3) -> list:
 
 def lw(text: list, width: int = None) -> list:
     if width is None:
-        width, _ = detect_size()
+        _, width = detect_size()
+    width = max(width, 1)  # textwrap raises on width < 1
 
     return [
         wrapped
@@ -294,17 +314,22 @@ def _draw_sidebar(stdscr, sidebar, sidebar_width, maxx, maxy):
     if sidebar is None:
         return
 
-    # Draw vertical separator
-    for y in range(3, maxy - 1):
-        stdscr.addch(y, sidebar_width + 1, "│", curses.color_pair(SECONDARY_PAIR))
+    attr = curses.color_pair(SECONDARY_PAIR)
+
+    # Draw vertical separator (nothing to draw on tiny terminals)
+    if maxy > 4:
+        for y in range(3, maxy - 1):
+            safe_addstr(stdscr, y, sidebar_width + 1, "│", attr)
+        safe_addstr(stdscr, maxy - 1, sidebar_width + 1, "┴", attr)
 
     # Draw horizontal separator line under title
-    stdscr.addch(2, 0, "├", curses.color_pair(SECONDARY_PAIR))
-    stdscr.addch(2, maxx - 1, "┤", curses.color_pair(SECONDARY_PAIR))
-    stdscr.addch(y + 1, sidebar_width + 1, "┴", curses.color_pair(SECONDARY_PAIR))
-    separator_line = "─" * (maxx - 2)
-    stdscr.addstr(2, 1, separator_line, curses.color_pair(SECONDARY_PAIR))
-    stdscr.addch(2, sidebar_width + 1, "┬", curses.color_pair(SECONDARY_PAIR))
+    if maxx > 2:
+        safe_addstr(stdscr, 2, 0, "├", attr)
+        separator_line = "─" * (maxx - 2)
+        safe_addstr(stdscr, 2, 1, separator_line, attr)
+        safe_addstr(stdscr, 2, maxx - 1, "┤", attr)
+        if sidebar_width + 1 < maxx - 1:
+            safe_addstr(stdscr, 2, sidebar_width + 1, "┬", attr)
 
     # Draw sidebar items
     y = 3
@@ -312,9 +337,9 @@ def _draw_sidebar(stdscr, sidebar, sidebar_width, maxx, maxy):
         if y >= maxy - 2:  # Don't draw beyond available space
             break
         sidebar_text = f"- [ ] {item}"
-        stdscr.addstr(y, 2, sidebar_text[: sidebar_width - 2])
+        safe_addstr(stdscr, y, 2, sidebar_text[: sidebar_width - 2])
         if checked:
-            stdscr.addch(y, 5, "x", curses.color_pair(SECONDARY_PAIR))
+            safe_addstr(stdscr, y, 5, "x", attr)
         y += 1
 
 
@@ -353,13 +378,14 @@ def message(
                         scroll = 0
 
                         stdscr.clear()
-                        stdscr.addstr(
+                        safe_addstr(
+                            stdscr,
                             1,
                             2,
                             label + (" (DRYRUN)" if DRYRUN else ""),
                             curses.A_BOLD | curses.A_UNDERLINE,
                         )
-                    except:
+                    except Exception:
                         cached = [0, 0]
                         continue
 
@@ -369,7 +395,7 @@ def message(
 
                     visible_lines = text[scroll : scroll + content_height]
                     for i, line in enumerate(visible_lines):
-                        stdscr.addstr(3 + i, content_x, line[:content_width])
+                        safe_addstr(stdscr, 3 + i, content_x, line[:content_width])
 
                     if not prompt:
                         draw_border()
@@ -382,8 +408,8 @@ def message(
                     draw_border()
                     _draw_sidebar(stdscr, sidebar, sidebar_width, maxx, maxy)
 
-                    stdscr.attron(curses.A_REVERSE)
-                    stdscr.addstr(
+                    safe_addstr(
+                        stdscr,
                         maxy - 2,
                         content_x,
                         (
@@ -392,10 +418,10 @@ def message(
                             else ""
                         )
                         + " Press Enter to continue ",
+                        curses.A_REVERSE,
                     )
-                    stdscr.attroff(curses.A_REVERSE)
                     refresh()
-                except:
+                except Exception:
                     cached = [0, 0]
                     break
 
@@ -414,9 +440,9 @@ def message(
             if ok:
                 return
         except KeyboardInterrupt:
-            pass
-        except:
-            pass
+            return
+        except Exception:
+            time.sleep(0.05)
 
 
 def confirm(
@@ -469,13 +495,14 @@ def confirm(
                         work_text = lw(work_text, content_width)
                         scroll = 0
                         stdscr.clear()
-                        stdscr.addstr(
+                        safe_addstr(
+                            stdscr,
                             1,
                             2,
                             label + (" (DRYRUN)" if DRYRUN else ""),
                             curses.A_BOLD | curses.A_UNDERLINE,
                         )
-                    except:
+                    except Exception:
                         cached = [0, 0]
                         break
 
@@ -484,10 +511,9 @@ def confirm(
                         clear_line(3 + i)
                     visible_lines = work_text[scroll : scroll + content_height]
                     for i, line in enumerate(visible_lines):
-                        stdscr.addstr(3 + i, content_x, line[:content_width])
+                        safe_addstr(stdscr, 3 + i, content_x, line[:content_width])
 
                     clear_line(maxy - 2)
-                    stdscr.attron(curses.A_REVERSE)
 
                     prompt_line = ""
                     if sel is True:
@@ -503,14 +529,15 @@ def confirm(
                     if sel is not None:
                         prompt_line += " Press enter to continue "
 
-                    stdscr.addstr(maxy - 2, content_x, prompt_line)
-                    stdscr.attroff(curses.A_REVERSE)
+                    safe_addstr(
+                        stdscr, maxy - 2, content_x, prompt_line, curses.A_REVERSE
+                    )
 
                     draw_border()
                     _draw_sidebar(stdscr, sidebar, sidebar_width, maxx, maxy)
-                    stdscr.move((maxy - 2), content_x + len(prompt_line))
+                    safe_move(stdscr, maxy - 2, content_x + len(prompt_line))
                     refresh()
-                except:
+                except Exception:
                     cached = [0, 0]
                     break
 
@@ -541,9 +568,9 @@ def confirm(
                 elif sel is not None:
                     sel = None
         except KeyboardInterrupt:
-            pass
-        except:
-            pass
+            return False
+        except Exception:
+            time.sleep(0.05)
 
 
 def selector(
@@ -591,7 +618,8 @@ def selector(
                         # Title
                         if label:
                             clear_line(1)
-                            stdscr.addstr(
+                            safe_addstr(
+                                stdscr,
                                 1,
                                 2,
                                 label + (" (DRYRUN)" if DRYRUN else ""),
@@ -649,39 +677,50 @@ def selector(
                         # Draw bottom help text
                         help_y = h - 2
                         clear_line(help_y)
-                        stdscr.addstr(
+                        safe_addstr(
+                            stdscr,
                             help_y,
                             content_x,
                             "<SPACE>",
                             curses.A_BOLD | curses.A_REVERSE,
                         )
-                        stdscr.addstr(
+                        safe_addstr(
+                            stdscr,
                             help_y,
                             content_x + 8,
                             "Select" if multi else "",
                             curses.A_BOLD,
                         )
-                        stdscr.addstr(
+                        safe_addstr(
+                            stdscr,
                             help_y,
                             content_x + 16,
                             "<ENTER>",
                             curses.A_BOLD | curses.A_REVERSE,
                         )
-                        stdscr.addstr(help_y, content_x + 24, "Confirm", curses.A_BOLD)
-                        stdscr.addstr(
+                        safe_addstr(
+                            stdscr, help_y, content_x + 24, "Confirm", curses.A_BOLD
+                        )
+                        safe_addstr(
+                            stdscr,
                             help_y,
                             content_x + 33,
                             "<Q>",
                             curses.A_BOLD | curses.A_REVERSE,
                         )
-                        stdscr.addstr(help_y, content_x + 37, "Exit", curses.A_BOLD)
-                        stdscr.addstr(
+                        safe_addstr(
+                            stdscr, help_y, content_x + 37, "Exit", curses.A_BOLD
+                        )
+                        safe_addstr(
+                            stdscr,
                             help_y,
                             content_x + 44,
                             "</>",
                             curses.A_BOLD | curses.A_REVERSE,
                         )
-                        stdscr.addstr(help_y, content_x + 49, "Search", curses.A_BOLD)
+                        safe_addstr(
+                            stdscr, help_y, content_x + 49, "Search", curses.A_BOLD
+                        )
 
                         draw_border()
                         _draw_sidebar(stdscr, sidebar, sidebar_width, w, h)
@@ -738,11 +777,11 @@ def selector(
                         filtered = draw()
 
                 except KeyboardInterrupt:
-                    pass
+                    return [] if multi else None
                 except Exception:
                     break
         except Exception:
-            pass
+            time.sleep(0.05)
 
 
 def qr_view(
@@ -818,25 +857,34 @@ def text_input(
                 clear()
                 # Draw label
                 if label:
-                    stdscr.addstr(
+                    safe_addstr(
+                        stdscr,
                         1,
                         2,
                         label + (" (DRYRUN)" if DRYRUN else ""),
                         curses.A_BOLD | curses.A_UNDERLINE,
                     )
                 # Draw help text
-                stdscr.addstr(
-                    h - 2, content_x, "<ENTER>", curses.A_BOLD | curses.A_REVERSE
+                safe_addstr(
+                    stdscr,
+                    h - 2,
+                    content_x,
+                    "<ENTER>",
+                    curses.A_BOLD | curses.A_REVERSE,
                 )
-                stdscr.addstr(h - 2, content_x + 8, "Confirm", curses.A_BOLD)
-                stdscr.addstr(
-                    h - 2, content_x + 18, "<ESC>", curses.A_BOLD | curses.A_REVERSE
+                safe_addstr(stdscr, h - 2, content_x + 8, "Confirm", curses.A_BOLD)
+                safe_addstr(
+                    stdscr,
+                    h - 2,
+                    content_x + 18,
+                    "<ESC>",
+                    curses.A_BOLD | curses.A_REVERSE,
                 )
-                stdscr.addstr(h - 2, content_x + 25, "Cancel", curses.A_BOLD)
+                safe_addstr(stdscr, h - 2, content_x + 25, "Cancel", curses.A_BOLD)
 
                 # Draw prompt
                 for i, line in enumerate(prompt):
-                    stdscr.addstr(start_y + i, content_x, line, curses.A_BOLD)
+                    safe_addstr(stdscr, start_y + i, content_x, line, curses.A_BOLD)
 
                 # Draw input field and border/sidebar
                 draw_input_field(h, w, content_x, content_width, sidebar_width)
@@ -855,7 +903,8 @@ def text_input(
 
                 line = display.ljust(content_width)
                 clear_line(start_y + len(prompt))
-                stdscr.addstr(
+                safe_addstr(
+                    stdscr,
                     start_y + len(prompt),
                     content_x + 2,
                     line[: content_width - 3],
@@ -864,7 +913,7 @@ def text_input(
 
                 draw_border()
                 _draw_sidebar(stdscr, sidebar, sidebar_width, w, h)
-                stdscr.move(start_y + len(prompt), content_x + 2 + cursor)
+                safe_move(stdscr, start_y + len(prompt), content_x + 2 + cursor)
                 refresh()
 
             h, w = detect_size()
@@ -915,10 +964,13 @@ def text_input(
 
                 draw_input_field(h, w, content_x, content_width, sidebar_width)
         except KeyboardInterrupt:
+            return
+        except Exception:
+            time.sleep(0.05)
+        try:
+            curses.curs_set(0)
+        except curses.error:
             pass
-        except:
-            pass
-        curses.curs_set(0)
 
 
 def draw_border() -> None:
@@ -964,34 +1016,63 @@ def refresh() -> None:
 
 def clear_line(y) -> None:
     """
-    Move to line y and clear it.
+    Move to line y and clear it, ignoring out-of-bounds rows.
     """
-    stdscr.move(y, 0)
-    stdscr.clrtoeol()
+    try:
+        maxy, _ = stdscr.getmaxyx()
+        if 0 <= y < maxy:
+            stdscr.move(y, 0)
+            stdscr.clrtoeol()
+    except curses.error:
+        pass
+
+
+def safe_addstr(win, y: int, x: int, text: str, attr: int = 0) -> None:
+    """
+    addstr that never raises on overflow: truncates text to the columns
+    remaining on line y and swallows curses errors (bad coords etc.).
+    """
+    try:
+        maxy, maxx = win.getmaxyx()
+        if y < 0 or y >= maxy or x < 0 or x >= maxx:
+            return
+        text = text[: maxx - x]
+        if text:
+            win.addstr(y, x, text, attr)
+    except curses.error:
+        pass
+
+
+def safe_move(win, y: int, x: int) -> None:
+    """
+    move() with coordinates clamped to the window.
+    """
+    try:
+        maxy, maxx = win.getmaxyx()
+        win.move(max(0, min(y, maxy - 1)), max(0, min(x, maxx - 1)))
+    except curses.error:
+        pass
 
 
 def draw_list(title: str, options: list, selected: int, special: bool = False) -> None:
-    stdscr.addstr(1, 2, title, curses.A_BOLD | curses.A_UNDERLINE)
+    safe_addstr(stdscr, 1, 2, title, curses.A_BOLD | curses.A_UNDERLINE)
 
     h, w = detect_size()
-    for idx, option in enumerate(options):
-        # Prevent drawing outside the screen
-        if 3 + idx >= h - 1:
-            break
+    height = max(0, h - 4)
+    start = max(0, selected - height + 1)
+    for row, option in enumerate(options[start : start + height]):
         x = 4
-        y = 3 + idx
+        y = 3 + row
         clear_line(y)
-        draw_border()
-        if idx == selected:
+        if start + row == selected:
             if special:
-                stdscr.addstr(y, x, "[< " + option + " >]")
+                safe_addstr(stdscr, y, x, "[< " + option + " >]")
             else:
-                stdscr.attron(curses.A_REVERSE)
-                stdscr.addstr(y, x, "[> " + option + " <]")
-                stdscr.attroff(curses.A_REVERSE)
+                safe_addstr(stdscr, y, x, "[> " + option + " <]", curses.A_REVERSE)
         else:
-            stdscr.addstr(y, x, option)
+            safe_addstr(stdscr, y, x, option)
 
+    draw_border()
     refresh()
 
 
@@ -1040,8 +1121,8 @@ def draw_menu(title: str, options: list):
         except KeyboardInterrupt:
             wait_clear()
             stdscr.clear()
-        except:
-            pass
+        except Exception:
+            time.sleep(0.05)
 
 
 def draw_custom(commands: list) -> None:
@@ -1059,11 +1140,9 @@ def draw_custom(commands: list) -> None:
     for cmd in commands:
         if isinstance(cmd, list):
             if not cmd[0]:
-                stdscr.addstr(cmd[2], cmd[1], cmd[3])
+                safe_addstr(stdscr, cmd[2], cmd[1], cmd[3])
             elif cmd[0] == -1:
-                stdscr.attron(curses.A_REVERSE)
-                stdscr.addstr(cmd[2], cmd[1], cmd[3])
-                stdscr.attroff(curses.A_REVERSE)
+                safe_addstr(stdscr, cmd[2], cmd[1], cmd[3], curses.A_REVERSE)
             elif cmd[0] == 1:
                 clear_line(cmd[1])
             elif cmd[0] == 2:
@@ -1076,7 +1155,8 @@ def draw_custom(commands: list) -> None:
 
 def menu(title: str, actions: dict[str, callable], back: str = "Go Back") -> None:
     """
-    Draw, execute and return the result with menu ui.
+    Draw the menu and execute the chosen action until Back is picked.
+    Returns None.
     """
     options = list(actions.keys()) + [back]
 
